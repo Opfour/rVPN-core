@@ -294,6 +294,15 @@ pub fn set_last_error(msg: &str) {
     *guard = Some(msg.to_string());
 }
 
+/// Clear at the start of every connection attempt so a read after a
+/// failed attempt provably returns THAT attempt's error, never a
+/// previous one's leftover (a stale mismatch must never re-stage the
+/// identity dialog with old pins).
+fn clear_last_error() {
+    let mut guard = LAST_ERROR.lock().unwrap();
+    *guard = None;
+}
+
 /// Get the last error message
 /// - Returns: Error message C string, or nil if no error
 ///   Caller must free with rvpn_free_string()
@@ -610,6 +619,7 @@ fn tun_config_from_mobile(mobile_config: MobileConfig) -> TunConfig {
 /// The `config_json` pointer must be a valid null-terminated C string.
 #[no_mangle]
 pub unsafe extern "C" fn rvpn_start(config_json: *const c_char) -> c_int {
+    clear_last_error();
     info!("[IOS_TUN_FFI] rvpn_start() called");
 
     if config_json.is_null() {
@@ -730,6 +740,7 @@ const ERROR_IDENTITY_MISMATCH: c_int = -20;
 /// The `config_json` pointer must be a valid null-terminated C string.
 #[no_mangle]
 pub unsafe extern "C" fn rvpn_tun_create(config_json: *const c_char) -> c_int {
+    clear_last_error();
     // Initialize tracing if not already done (Swift may call rvpn_tun_create directly
     // without calling rvpn_initialize first)
     init_tracing();
@@ -919,6 +930,7 @@ pub unsafe extern "C" fn rvpn_tun_create(config_json: *const c_char) -> c_int {
 /// 0 on success, -1 on error
 #[no_mangle]
 pub extern "C" fn rvpn_tun_start() -> c_int {
+    clear_last_error();
     info!("[IOS_TUN_FFI] rvpn_tun_start() called");
 
     // Get the client
@@ -2587,5 +2599,83 @@ mod apple_dns_wiring_tests {
             client2.server_ip(),
             Some(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST))
         );
+    }
+}
+
+#[cfg(test)]
+mod gate_entry_clear_tests {
+    // Gate verification for rvpn-core PR #84 — Maya's condition 2
+    // ("clear at entry", posted 2026-12-12), executed 2026-12-13 by Lucy.
+    //
+    // Every attempt entry point clears LAST_ERROR at the top, so an attempt
+    // that fails with an error that never sets text (Maya's example: no
+    // network before the handshake) leaves the slot EMPTY — never the
+    // previous attempt's mismatch. The no-client start failure is the
+    // host-runnable instance of "fails before the handshake, writes no text":
+    // rvpn_tun_start returns ERROR_NOT_INITIALIZED without touching LAST_ERROR.
+    use super::*;
+
+    const STALE_MISMATCH: &str = "IDENTITY_MISMATCH expected=ik:1:old actual=ik:1:new";
+
+    fn slot() -> Option<String> {
+        LAST_ERROR.lock().unwrap().clone()
+    }
+
+    #[test]
+    fn start_entry_clears_and_no_text_failure_leaves_slot_empty() {
+        let _hold = crate::dns_server::runtime_statics_mutex()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        super::rvpn_tun_destroy();
+
+        // Attempt 1 leaves a terminal mismatch marker behind.
+        set_last_error(STALE_MISMATCH);
+        assert_eq!(slot().as_deref(), Some(STALE_MISMATCH));
+
+        // Attempt 2: the entry point clears at the top, then fails (no
+        // client installed) without writing any error text.
+        let rc = unsafe { super::rvpn_tun_start() };
+        assert_eq!(rc, super::ERROR_NOT_INITIALIZED);
+        assert_eq!(
+            slot(),
+            None,
+            "after a no-text failure the slot must be empty — never the stale mismatch"
+        );
+
+        // Retry re-entry: the guarantee holds every time the entry runs.
+        set_last_error(STALE_MISMATCH);
+        let rc = unsafe { super::rvpn_tun_start() };
+        assert_eq!(rc, super::ERROR_NOT_INITIALIZED);
+        assert_eq!(slot(), None);
+
+        super::rvpn_tun_destroy();
+        crate::dns_server::reset_physical_dns_runtime();
+    }
+
+    #[test]
+    fn create_entry_clears_and_failed_create_reports_empty_or_new_reason() {
+        let _hold = crate::dns_server::runtime_statics_mutex()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        super::rvpn_tun_destroy();
+
+        set_last_error(STALE_MISMATCH);
+        let json = serde_json::json!({
+            "serverAddress": "vpn.example.com",
+            "identityKeyPath": "/nonexistent/ik",
+            "prekeyBundlePath": "/nonexistent/pb",
+        })
+        .to_string();
+        let c = std::ffi::CString::new(json).unwrap();
+        let rc = unsafe { super::rvpn_tun_create(c.as_ptr()) };
+        assert_ne!(rc, super::SUCCESS, "missing key files fail the create");
+        assert_ne!(
+            slot().as_deref(),
+            Some(STALE_MISMATCH),
+            "the stale mismatch must be gone after the entry point ran"
+        );
+
+        super::rvpn_tun_destroy();
+        crate::dns_server::reset_physical_dns_runtime();
     }
 }
